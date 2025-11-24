@@ -2,7 +2,6 @@ use anyhow::Result;
 use clap::Parser;
 use std::path::PathBuf;
 use std::fs;
-use std::mem;
 
 mod helper;
 
@@ -121,12 +120,6 @@ fn main() -> Result<()> {
     }
 
     println!("\n=== Synthesis completed successfully! ===");
-    
-    // Prevent ONNX Runtime sessions from being dropped, which causes mutex cleanup issues
-    mem::forget(text_to_speech);
-    
-    // Use _exit to bypass all cleanup handlers and avoid ONNX Runtime mutex issues on macOS
-    unsafe {
-        libc::_exit(0);
-    }
+
+    Ok(())
 }

@@ -4,8 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-# ONNX Runtime
-ort = "2.0.0-rc.7"
+rten = { git = "https://github.com/robertknight/rten.git", rev = "1503f735307b5522d72c93bdf829ea06c7caa120" }
 
 # Array processing (like NumPy)
 ndarray = { version = "0.16", features = ["rayon"] }

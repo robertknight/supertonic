@@ -526,11 +526,6 @@ pub fn sanitize_filename(text: &str, max_len: usize) -> String {
 // ONNX Runtime Integration
 // ============================================================================
 
-use ort::{
-    session::Session,
-    value::Value,
-};
-
 pub struct Style {
     pub ttl: Array3<f32>,
     pub dp: Array3<f32>,
@@ -539,10 +534,10 @@ pub struct Style {
 pub struct TextToSpeech {
     cfgs: Config,
     text_processor: UnicodeProcessor,
-    dp_ort: Session,
-    text_enc_ort: Session,
-    vector_est_ort: Session,
-    vocoder_ort: Session,
+    dp_ort: rten::Model,
+    text_enc_ort: rten::Model,
+    vector_est_ort: rten::Model,
+    vocoder_ort: rten::Model,
     pub sample_rate: i32,
 }
 
@@ -550,10 +545,10 @@ impl TextToSpeech {
     pub fn new(
         cfgs: Config,
         text_processor: UnicodeProcessor,
-        dp_ort: Session,
-        text_enc_ort: Session,
-        vector_est_ort: Session,
-        vocoder_ort: Session,
+        dp_ort: rten::Model,
+        text_enc_ort: rten::Model,
+        vector_est_ort: rten::Model,
+        vocoder_ort: rten::Model,
     ) -> Self {
         let sample_rate = cfgs.ae.sample_rate;
         TextToSpeech {
@@ -578,48 +573,81 @@ impl TextToSpeech {
 
         // Process text
         let (text_ids, text_mask) = self.text_processor.call(text_list);
-        
+
         let text_ids_array = {
             let text_ids_shape = (bsz, text_ids[0].len());
             let mut flat = Vec::new();
             for row in &text_ids {
-                flat.extend_from_slice(row);
+                for id in row {
+                    flat.push(*id as i32);
+                }
             }
             Array::from_shape_vec(text_ids_shape, flat)?
         };
 
-        let text_ids_value = Value::from_array(text_ids_array)?;
-        let text_mask_value = Value::from_array(text_mask.clone())?;
-        let style_dp_value = Value::from_array(style.dp.clone())?;
+        // Create a model input from a contiguous ndarray value. This does not
+        // copy the data.
+        macro_rules! value_from_array {
+            ($array:expr) => {
+                rten::ValueView::from_shape(
+                    $array.shape(),
+                    $array.as_slice().expect("array should be contiguous"),
+                )
+            };
+        }
+
+        let text_ids_value = value_from_array!(text_ids_array)?;
+        let text_mask_value = value_from_array!(text_mask)?;
+        let style_dp_value = value_from_array!(style.dp)?;
 
         // Predict duration
-        let dp_outputs = self.dp_ort.run(ort::inputs!{
-            "text_ids" => &text_ids_value,
-            "style_dp" => &style_dp_value,
-            "text_mask" => &text_mask_value
-        })?;
+        let [duration] = self.dp_ort.run_n(
+            vec![
+                (
+                    self.dp_ort.node_id("text_ids")?,
+                    text_ids_value.clone().into(),
+                ),
+                (self.dp_ort.node_id("style_dp")?, style_dp_value.into()),
+                (
+                    self.dp_ort.node_id("text_mask")?,
+                    text_mask_value.clone().into(),
+                ),
+            ],
+            [self.dp_ort.node_id("duration")?],
+            None,
+        )?;
 
-        let (_, duration_data) = dp_outputs["duration"].try_extract_tensor::<f32>()?;
+        let (_, duration_data) = duration.into_shape_vec::<f32, 1>()?;
         let mut duration: Vec<f32> = duration_data.to_vec();
-        
+
         // Apply speed factor to duration
         for dur in duration.iter_mut() {
             *dur /= speed;
         }
 
         // Encode text
-        let style_ttl_value = Value::from_array(style.ttl.clone())?;
-        let text_enc_outputs = self.text_enc_ort.run(ort::inputs!{
-            "text_ids" => &text_ids_value,
-            "style_ttl" => &style_ttl_value,
-            "text_mask" => &text_mask_value
-        })?;
-
-        let (text_emb_shape, text_emb_data) = text_enc_outputs["text_emb"].try_extract_tensor::<f32>()?;
-        let text_emb = Array3::from_shape_vec(
-            (text_emb_shape[0] as usize, text_emb_shape[1] as usize, text_emb_shape[2] as usize),
-            text_emb_data.to_vec()
+        let style_ttl_value = value_from_array!(style.ttl)?;
+        let [text_emb] = self.text_enc_ort.run_n(
+            vec![
+                (
+                    self.text_enc_ort.node_id("text_ids")?,
+                    text_ids_value.into(),
+                ),
+                (
+                    self.text_enc_ort.node_id("style_ttl")?,
+                    style_ttl_value.clone().into(),
+                ),
+                (
+                    self.text_enc_ort.node_id("text_mask")?,
+                    text_mask_value.into(),
+                ),
+            ],
+            [self.text_enc_ort.node_id("text_emb")?],
+            None,
         )?;
+
+        let (text_emb_shape, text_emb_data) = text_emb.into_shape_vec::<f32, 3>()?;
+        let text_emb = Array3::from_shape_vec(text_emb_shape, text_emb_data.to_vec())?;
 
         // Sample noisy latent
         let (mut xt, latent_mask) = sample_noisy_latent(
@@ -637,37 +665,64 @@ impl TextToSpeech {
         for step in 0..total_step {
             let current_step_array = Array::from_elem(bsz, step as f32);
 
-            let xt_value = Value::from_array(xt.clone())?;
-            let text_emb_value = Value::from_array(text_emb.clone())?;
-            let latent_mask_value = Value::from_array(latent_mask.clone())?;
-            let text_mask_value2 = Value::from_array(text_mask.clone())?;
-            let current_step_value = Value::from_array(current_step_array)?;
-            let total_step_value = Value::from_array(total_step_array.clone())?;
+            let xt_value = value_from_array!(xt)?;
+            let text_emb_value = value_from_array!(text_emb)?;
+            let latent_mask_value = value_from_array!(latent_mask)?;
+            let text_mask_value2 = value_from_array!(text_mask)?;
+            let current_step_value = value_from_array!(current_step_array)?;
+            let total_step_value = value_from_array!(total_step_array)?;
 
-            let vector_est_outputs = self.vector_est_ort.run(ort::inputs!{
-                "noisy_latent" => &xt_value,
-                "text_emb" => &text_emb_value,
-                "style_ttl" => &style_ttl_value,
-                "latent_mask" => &latent_mask_value,
-                "text_mask" => &text_mask_value2,
-                "current_step" => &current_step_value,
-                "total_step" => &total_step_value
-            })?;
-
-            let (denoised_shape, denoised_data) = vector_est_outputs["denoised_latent"].try_extract_tensor::<f32>()?;
-            xt = Array3::from_shape_vec(
-                (denoised_shape[0] as usize, denoised_shape[1] as usize, denoised_shape[2] as usize),
-                denoised_data.to_vec()
+            let [denoised_latent] = self.vector_est_ort.run_n(
+                vec![
+                    (
+                        self.vector_est_ort.node_id("noisy_latent")?,
+                        xt_value.into(),
+                    ),
+                    (
+                        self.vector_est_ort.node_id("text_emb")?,
+                        text_emb_value.into(),
+                    ),
+                    (
+                        self.vector_est_ort.node_id("style_ttl")?,
+                        style_ttl_value.clone().into(),
+                    ),
+                    (
+                        self.vector_est_ort.node_id("latent_mask")?,
+                        latent_mask_value.into(),
+                    ),
+                    (
+                        self.vector_est_ort.node_id("text_mask")?,
+                        text_mask_value2.into(),
+                    ),
+                    (
+                        self.vector_est_ort.node_id("current_step")?,
+                        current_step_value.into(),
+                    ),
+                    (
+                        self.vector_est_ort.node_id("total_step")?,
+                        total_step_value.into(),
+                    ),
+                ],
+                [self.vector_est_ort.node_id("denoised_latent")?],
+                None,
             )?;
+
+            let (denoised_shape, denoised_data) = denoised_latent.into_shape_vec::<f32, 3>()?;
+            xt = Array3::from_shape_vec(denoised_shape, denoised_data)?;
         }
 
         // Generate waveform
-        let final_latent_value = Value::from_array(xt)?;
-        let vocoder_outputs = self.vocoder_ort.run(ort::inputs!{
-            "latent" => &final_latent_value
-        })?;
+        let final_latent_value = rten::ValueView::from_shape(xt.shape(), xt.as_slice().unwrap())?;
+        let [wav_tts] = self.vocoder_ort.run_n(
+            vec![(
+                self.vocoder_ort.node_id("latent")?,
+                final_latent_value.into(),
+            )],
+            [self.vocoder_ort.node_id("wav_tts")?],
+            None,
+        )?;
 
-        let (_, wav_data) = vocoder_outputs["wav_tts"].try_extract_tensor::<f32>()?;
+        let (_, wav_data) = wav_tts.into_shape_vec::<f32, 2>()?;
         let wav: Vec<f32> = wav_data.to_vec();
 
         Ok((wav, duration))
@@ -806,14 +861,10 @@ pub fn load_text_to_speech(onnx_dir: &str, use_gpu: bool) -> Result<TextToSpeech
     let vector_est_path = format!("{}/vector_estimator.onnx", onnx_dir);
     let vocoder_path = format!("{}/vocoder.onnx", onnx_dir);
 
-    let dp_ort = Session::builder()?
-        .commit_from_file(&dp_path)?;
-    let text_enc_ort = Session::builder()?
-        .commit_from_file(&text_enc_path)?;
-    let vector_est_ort = Session::builder()?
-        .commit_from_file(&vector_est_path)?;
-    let vocoder_ort = Session::builder()?
-        .commit_from_file(&vocoder_path)?;
+    let dp_ort = rten::Model::load_file(&dp_path)?;
+    let text_enc_ort = rten::Model::load_file(&text_enc_path)?;
+    let vector_est_ort = rten::Model::load_file(&vector_est_path)?;
+    let vocoder_ort = rten::Model::load_file(&vocoder_path)?;
 
     let unicode_indexer_path = format!("{}/unicode_indexer.json", onnx_dir);
     let text_processor = UnicodeProcessor::new(&unicode_indexer_path)?;
